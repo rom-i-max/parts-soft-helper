@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         Autobark Order Items Helper
-// @namespace    http://tampermonkey.net
+// @namespace    https://github.com/rom-i-max/parts-soft-helper
 // @version      4.3
 // @description  Подсветка предоплаты, телефоны/WA/TG, печать счёта + оплаты/возвраты с защитой от дублей, журналом до/после и отменой строго клиента заказа
+// @author       rom-i-max
 // @match        https://admin.autobark.ru/order_items*
-// @updateURL    https://githubusercontent.com<USER>/<REPO>/main/autobark-order-items-helper.user.js
-// @downloadURL  https://githubusercontent.com<USER>/<REPO>/main/autobark-order-items-helper.user.js
+// @updateURL    https://raw.githubusercontent.com/rom-i-max/parts-soft-helper/main/parts-soft-helper.user.js
+// @downloadURL  https://raw.githubusercontent.com/rom-i-max/parts-soft-helper/main/parts-soft-helper.user.js
 // @grant        none
 // ==/UserScript==
 
