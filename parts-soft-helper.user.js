@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Autobark Order Items Helper
 // @namespace    https://github.com/rom-i-max/parts-soft-helper
-// @version      4.3
-// @description  Подсветка предоплаты, телефоны/WA/TG, печать счёта + оплаты/возвраты с защитой от дублей, журналом до/после и отменой строго клиента заказа
+// @version      4.4
+// @description  Подсветка предоплаты, телефоны/WA/TG, печать счёта + оплаты/возвраты, кнопка «оплачен и выдан», количества и защита от дублей
 // @author       rom-i-max
 // @match        https://admin.autobark.ru/order_items*
 // @updateURL    https://raw.githubusercontent.com/rom-i-max/parts-soft-helper/main/parts-soft-helper.user.js
@@ -15,7 +15,6 @@
 
     // ==================== 1. НАСТРОЙКИ ====================
     const CONFIG = {
-        // Модуль 1: Подсветка предоплаты
         highlightBgColor: '#ffe0e0',
         blinkBgColor: '#ff9999',
         triggerText: 'предоплата',
@@ -23,16 +22,12 @@
         blinkCount: 3,
         blinkIntervalMs: 250,
 
-        // Модуль 2: Телефонные ссылки
         phoneProtocol: 'callto:',
         phonePrefix: '+',
 
-        // Модуль 3: Кнопки копирования, WA и TG
         copyPhoneWithPlus: true,
         iconSizePx: 15,
         toastDurationMs: 1300,
-
-        // Задержка после AJAX-подгрузки новых строк (мс)
         ajaxRenderDelayMs: 150,
 
         // Модуль 4: Быстрая печать счёта
@@ -45,15 +40,21 @@
             { text: '$*', title: 'Предоплата + скрыть артикулы', bg: '#b85d19', query: '&prepay=1&mask=1' }
         ],
 
-        // Модуль 5: Внесение и отмена оплат
+        // Модуль 5: Оплаты, выдача и отмена (порядок в массиве = порядок кнопок слева направо)
         paymentIncomeType: 'Наличный расчет', // также: 'Безналичный расчет', 'Через Интернет'
         paymentButtons: [
-            { kind: 'order', text: 'заказ оплачен', bg: '#1e7e34', title: 'Внести на баланс клиента сумму заказа' },
-            { kind: 'custom', text: 'внести оплату', bg: '#2b579a', title: 'Внести произвольную сумму на баланс клиента' },
-            { kind: 'debt', text: 'долгов нет', bg: '#b85d19', title: 'Погасить долг клиента по текущему балансу' }
+            { kind: 'paid_issued', text: 'оплачен и выдан', bg: '#146c43', title: 'Оплатить сумму заказа, проставить количества и перевести заказ в «Выдано»' },
+            { kind: 'order', text: 'оплачен', bg: '#1e7e34', title: 'Внести на баланс клиента сумму заказа' },
+            { kind: 'custom', text: 'внести сумму', bg: '#2b579a', title: 'Внести сумму: положительную — оплата, отрицательную — возврат' },
+            { kind: 'debt', text: 'закрыть долг', bg: '#b85d19', title: 'Погасить долг клиента по свежему балансу до нуля' }
         ],
         historyStorageKey: 'abPayHistoryV1',
-        repeatPayCooldownMs: 60 * 1000
+        repeatPayCooldownMs: 60 * 1000,
+
+        // Автоматически проставлять количества при ручной смене статуса на «Готов к выдаче» (id 7)
+        autoFillQuantitiesOnReadyStatus: true,
+        readyForPickupStatusId: 7,
+        issuedStatusId: 8 // «Выдано» (проверено по селекту статусов)
     };
 
     const URL_TEMPLATES = {
@@ -108,22 +109,12 @@
         if (title) el.title = title;
 
         Object.assign(el.style, {
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            width: CONFIG.iconSizePx + 'px',
-            height: CONFIG.iconSizePx + 'px',
-            minWidth: CONFIG.iconSizePx + 'px',
-            minHeight: CONFIG.iconSizePx + 'px',
-            flexShrink: '0',
-            marginLeft: '4px',
-            padding: '0',
-            border: 'none',
-            background: 'transparent',
-            verticalAlign: 'middle',
-            cursor: 'pointer',
-            textDecoration: 'none',
-            transition: 'transform 0.12s ease'
+            display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+            width: CONFIG.iconSizePx + 'px', height: CONFIG.iconSizePx + 'px',
+            minWidth: CONFIG.iconSizePx + 'px', minHeight: CONFIG.iconSizePx + 'px',
+            flexShrink: '0', marginLeft: '4px', padding: '0', border: 'none',
+            background: 'transparent', verticalAlign: 'middle', cursor: 'pointer',
+            textDecoration: 'none', transition: 'transform 0.12s ease'
         });
 
         el.append(createSvgIcon(iconDef, CONFIG.iconSizePx));
@@ -136,27 +127,14 @@
     function showCopiedToast(anchorEl, text) {
         const toast = document.createElement('div');
         toast.textContent = text || 'Скопировано';
-
         const rect = anchorEl.getBoundingClientRect();
         Object.assign(toast.style, {
-            position: 'fixed',
-            left: (rect.left + rect.width / 2) + 'px',
-            top: (rect.top - 26) + 'px',
-            transform: 'translateX(-50%)',
-            background: '#24292f',
-            color: '#fff',
-            fontSize: '11px',
-            lineHeight: '1',
-            padding: '5px 8px',
-            borderRadius: '4px',
-            whiteSpace: 'nowrap',
-            zIndex: '99999',
-            pointerEvents: 'none',
-            boxShadow: '0 2px 6px rgba(0,0,0,0.2)',
-            opacity: '1',
-            transition: 'opacity 0.2s ease, transform 0.2s ease'
+            position: 'fixed', left: (rect.left + rect.width / 2) + 'px', top: (rect.top - 26) + 'px',
+            transform: 'translateX(-50%)', background: '#24292f', color: '#fff', fontSize: '11px',
+            lineHeight: '1', padding: '5px 8px', borderRadius: '4px', whiteSpace: 'nowrap',
+            zIndex: '99999', pointerEvents: 'none', boxShadow: '0 2px 6px rgba(0,0,0,0.2)',
+            opacity: '1', transition: 'opacity 0.2s ease, transform 0.2s ease'
         });
-
         document.body.append(toast);
         setTimeout(() => {
             toast.style.opacity = '0';
@@ -240,12 +218,9 @@
             if (!container) return;
 
             const copyBtn = createActionControl({
-                tag: 'button',
-                title: 'Скопировать номер (' + numberToCopy + ')',
-                iconDef: ICONS.copy,
+                tag: 'button', title: 'Скопировать номер (' + numberToCopy + ')', iconDef: ICONS.copy,
                 onClick: (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
+                    e.preventDefault(); e.stopPropagation();
                     copyToClipboard(numberToCopy);
                     showCopiedToast(copyBtn, 'Скопировано');
                 }
@@ -256,21 +231,17 @@
             if (waLink) {
                 waLink.title = 'Скопировать ссылку WhatsApp Web';
                 waLink.addEventListener('click', (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
+                    e.preventDefault(); e.stopPropagation();
                     copyToClipboard(URL_TEMPLATES.waWebSend(digits));
                     showCopiedToast(waLink, 'Скопировано');
                 });
             }
 
             const tgBtn = createActionControl({
-                tag: 'a',
-                href: URL_TEMPLATES.tgDirectApp(digits),
-                title: 'Открыть в Telegram Desktop (+' + digits + ')',
-                iconDef: ICONS.telegram,
+                tag: 'a', href: URL_TEMPLATES.tgDirectApp(digits),
+                title: 'Открыть в Telegram Desktop (+' + digits + ')', iconDef: ICONS.telegram,
                 onClick: (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
+                    e.preventDefault(); e.stopPropagation();
                     openTelegramAppDirect(digits);
                 }
             });
@@ -289,36 +260,20 @@
     }
 
     function getPrintApiKey() {
-        try {
-            return localStorage.getItem(CONFIG.printApiKeyStorageKey) || '';
-        } catch (e) {
-            return '';
-        }
+        try { return localStorage.getItem(CONFIG.printApiKeyStorageKey) || ''; } catch (e) { return ''; }
     }
 
     function setPrintApiKey(value) {
-        try {
-            localStorage.setItem(CONFIG.printApiKeyStorageKey, value);
-        } catch (e) {
-            // ignore
-        }
+        try { localStorage.setItem(CONFIG.printApiKeyStorageKey, value); } catch (e) {}
     }
 
     function requestPrintApiKey(forcePrompt) {
         const current = getPrintApiKey();
         if (!forcePrompt && current) return current;
-
-        const entered = prompt(
-            forcePrompt
-                ? 'Введите новый API-ключ для печати счёта:'
-                : 'Введите API-ключ для печати счёта:',
-            current || ''
-        );
+        const entered = prompt(forcePrompt ? 'Введите новый API-ключ для печати счёта:' : 'Введите API-ключ для печати счёта:', current || '');
         if (entered === null) return null;
-
         const trimmed = entered.trim();
         if (!trimmed) return null;
-
         setPrintApiKey(trimmed);
         return trimmed;
     }
@@ -339,13 +294,12 @@
                 btn.title = item.title + ' (заказ № ' + orderId + ')';
                 btn.textContent = item.text;
                 Object.assign(btn.style, {
-                    flex: '1', minWidth: '0', padding: '2px 1px', fontSize: '9.5px',
-                    lineHeight: '1.2', letterSpacing: '-0.5px', background: item.bg,
-                    color: '#fff', border: 'none', borderRadius: '3px', cursor: 'pointer', fontWeight: 'bold'
+                    flex: '1', minWidth: '0', padding: '2px 1px', fontSize: '9.5px', lineHeight: '1.2',
+                    letterSpacing: '-0.5px', background: item.bg, color: '#fff', border: 'none',
+                    borderRadius: '3px', cursor: 'pointer', fontWeight: 'bold'
                 });
                 btn.addEventListener('click', function(e) {
-                    e.preventDefault();
-                    e.stopPropagation();
+                    e.preventDefault(); e.stopPropagation();
                     const key = requestPrintApiKey(false);
                     if (!key) return;
                     const targetUrl = CONFIG.printApiUrl + '?key=' + encodeURIComponent(key) +
@@ -360,27 +314,22 @@
             settingsBtn.title = 'Настроить API-ключ печати';
             settingsBtn.textContent = '⚙';
             Object.assign(settingsBtn.style, {
-                flex: '0 0 auto', minWidth: '18px', padding: '2px 3px', fontSize: '10px',
-                lineHeight: '1.2', background: '#6c757d', color: '#fff', border: 'none',
-                borderRadius: '3px', cursor: 'pointer', fontWeight: 'bold'
+                flex: '0 0 auto', minWidth: '18px', padding: '2px 3px', fontSize: '10px', lineHeight: '1.2',
+                background: '#6c757d', color: '#fff', border: 'none', borderRadius: '3px', cursor: 'pointer', fontWeight: 'bold'
             });
             settingsBtn.addEventListener('click', function(e) {
-                e.preventDefault();
-                e.stopPropagation();
+                e.preventDefault(); e.stopPropagation();
                 const key = requestPrintApiKey(true);
-                if (key) {
-                    showCopiedToast(settingsBtn, 'Ключ сохранён');
-                }
+                if (key) showCopiedToast(settingsBtn, 'Ключ сохранён');
             });
             group.appendChild(settingsBtn);
-
             (box.querySelector('div') || box).appendChild(group);
         });
     }
 
-    // ==================== 4. МОДУЛЬ ОПЛАТ (v4.2) ====================
+    // ==================== 4. МОДУЛЬ ОПЛАТ И ВЫДАЧИ (v4.4) ====================
 
-    const parseMoney = (s) => Number(String(s ?? '').replace(/[\s ]/g, '').replace(',', '.')) || 0;
+    const parseMoney = (s) => Number(String(s ?? '').replace(/[\s\u00A0]/g, '').replace(',', '.')) || 0;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
     function getCsrfToken() {
@@ -406,7 +355,6 @@
         return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
     }
 
-    // --- Журнал в localStorage (переживает перезагрузку страницы) ---
     function readHistory() {
         try { return JSON.parse(localStorage.getItem(CONFIG.historyStorageKey || 'abPayHistoryV1') || '[]'); } catch (e) { return []; }
     }
@@ -426,7 +374,6 @@
         if (idx >= 0) { Object.assign(list[idx], patch); writeHistory(list); }
     }
 
-    // --- Сумма заказа и свежий баланс конкретного клиента ---
     async function getOrderSum(card, orderId) {
         const scope = document.querySelectorAll('.ma-orders__order-item[data-order-id="' + CSS.escape(orderId) + '"]');
         for (const c of scope) {
@@ -439,9 +386,7 @@
                 }
             }
         }
-        const r = await fetch('/order_items?search[order_id_eq]=' + encodeURIComponent(orderId) + '&show_archive=1', {
-            credentials: 'same-origin'
-        });
+        const r = await fetch('/order_items?search[order_id_eq]=' + encodeURIComponent(orderId) + '&show_archive=1', { credentials: 'same-origin' });
         if (!r.ok) throw new Error('Сумма заказа HTTP ' + r.status);
         const d = new DOMParser().parseFromString(await r.text(), 'text/html');
         let total = 0;
@@ -461,7 +406,6 @@
         return src.textContent.trim();
     }
 
-    // Точечно обновляет баланс ТОЛЬКО у карточек этого клиента, без замены узлов
     function applyBalanceTextToCards(cid, txt) {
         const val = parseMoney(txt);
         const cls = 'text-nowrap ' + (val < 0 ? 'typ-danger' : 'typ-green');
@@ -484,24 +428,17 @@
         return txt;
     }
 
-    // --- Запросы POST / DELETE ---
     async function postBalancePayment(cid, sum, description) {
         const csrf = getCsrfToken();
         const fd = new FormData();
         [
-            ['utf8', '✓'],
-            ['authenticity_token', csrf],
-            ['balance[description]', description],
-            ['balance[sum]', Number(sum).toFixed(2)],
-            ['balance[edit_by_hand]', 'true'],
-            ['balance[income_type]', CONFIG.paymentIncomeType],
-            ['balance[created_at]', localDatetimeNow()],
-            ['commit', 'Создать']
+            ['utf8', '✓'], ['authenticity_token', csrf], ['balance[description]', description],
+            ['balance[sum]', Number(sum).toFixed(2)], ['balance[edit_by_hand]', 'true'],
+            ['balance[income_type]', CONFIG.paymentIncomeType], ['balance[created_at]', localDatetimeNow()], ['commit', 'Создать']
         ].forEach(([k, v]) => fd.append(k, v));
 
         const r = await fetch('/customers/' + encodeURIComponent(cid) + '/balances', {
-            method: 'POST',
-            credentials: 'same-origin',
+            method: 'POST', credentials: 'same-origin',
             headers: { 'X-CSRF-Token': csrf, 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'text/javascript, */*; q=0.01' },
             body: fd
         });
@@ -517,14 +454,12 @@
         }
         const csrf = getCsrfToken();
         const r = await fetch('/customers/' + encodeURIComponent(cid) + '/balances/' + encodeURIComponent(balanceId), {
-            method: 'DELETE',
-            credentials: 'same-origin',
+            method: 'DELETE', credentials: 'same-origin',
             headers: { 'X-CSRF-Token': csrf, 'X-Requested-With': 'XMLHttpRequest', 'Accept': '*/*' }
         });
         if (!r.ok && r.status !== 404) throw new Error('Удаление HTTP ' + r.status);
     }
 
-    // Поиск balanceId строго на странице баланса ЭТОГО клиента по уникальному описанию
     async function findCreatedBalanceId(cid, description) {
         for (let attempt = 0; attempt < 3; attempt++) {
             const r = await fetch('/customers/' + encodeURIComponent(cid) + '/balances', { credentials: 'same-origin' });
@@ -540,7 +475,6 @@
         return null;
     }
 
-    // --- Окно выбора и блокировка кнопок ---
     function askPayChoice(title, lines, options) {
         return new Promise((resolve) => {
             const overlay = document.createElement('div');
@@ -551,19 +485,13 @@
             const box = document.createElement('div');
             Object.assign(box.style, {
                 background: '#fff', color: '#222', borderRadius: '8px', padding: '16px',
-                maxWidth: '480px', width: '90%', boxShadow: '0 8px 30px rgba(0,0,0,0.25)',
-                fontSize: '13px', lineHeight: '1.4'
+                maxWidth: '480px', width: '90%', boxShadow: '0 8px 30px rgba(0,0,0,0.25)', fontSize: '13px', lineHeight: '1.4'
             });
             const h = document.createElement('div');
             h.textContent = title;
             Object.assign(h.style, { fontWeight: 'bold', fontSize: '15px', marginBottom: '8px' });
             box.append(h);
-            lines.forEach((t) => {
-                const p = document.createElement('div');
-                p.textContent = t;
-                p.style.marginBottom = '4px';
-                box.append(p);
-            });
+            lines.forEach((t) => { const p = document.createElement('div'); p.textContent = t; p.style.marginBottom = '4px'; box.append(p); });
             const btnRow = document.createElement('div');
             Object.assign(btnRow.style, { display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '14px', justifyContent: 'flex-end' });
 
@@ -594,7 +522,6 @@
         group.querySelectorAll('button').forEach((b) => { b.disabled = busy; b.style.opacity = busy ? '0.6' : '1'; });
     }
 
-    // Исполнение внесения с фиксацией баланса до/после в журнал
     async function executePayment({ cid, orderId, type, sum, makeDesc }) {
         const beforeText = await fetchClientBalanceText(cid);
         const beforeBalance = parseMoney(beforeText);
@@ -627,7 +554,6 @@
         }
     }
 
-    // --- Хелперы имени, произвольной суммы (с возвратом) и текста подтверждения ---
     function getCustomerName(head, card) {
         const raw = head.querySelector('.ma-customer__container__trigger')?.textContent ||
                     card.querySelector('.ma-customer__container__trigger')?.textContent || '';
@@ -662,25 +588,86 @@
 
         if (balanceOk) return { mode: 'sum', sum: orderSum };
 
-        const choice = await askPayChoice(
-            'Баланс не покрывает заказ',
-            [
-                'Клиент ID ' + cid + ', заказ № ' + orderId + ' на ' + orderSum.toFixed(2) + ' ₽.',
-                'Текущий баланс (только что проверен): ' + freshText + ' ₽.',
-                balance >= -0.004
-                    ? 'Баланс клиента не отрицательный — долга нет.'
-                    : 'Долг по балансу (' + debt.toFixed(2) + ' ₽) меньше суммы заказа (' + orderSum.toFixed(2) + ' ₽).'
-            ],
-            [
-                { value: 'cancel', label: 'Отменить', bg: '#6c757d' },
-                { value: 'debt', label: 'Закрыть долг до нуля (' + debt.toFixed(2) + ' ₽)', bg: '#1e7e34', disabled: !(debt > 0) },
-                { value: 'custom', label: 'Внести произвольную сумму', bg: '#2b579a' }
-            ]
-        );
+        const choice = await askPayChoice('Баланс не покрывает заказ', [
+            'Клиент ID ' + cid + ', заказ № ' + orderId + ' на ' + orderSum.toFixed(2) + ' ₽.',
+            'Текущий баланс (только что проверен): ' + freshText + ' ₽.',
+            balance >= -0.004 ? 'Баланс клиента не отрицательный — долга нет.' : 'Долг по балансу (' + debt.toFixed(2) + ' ₽) меньше суммы заказа (' + orderSum.toFixed(2) + ' ₽).'
+        ], [
+            { value: 'cancel', label: 'Отменить', bg: '#6c757d' },
+            { value: 'debt', label: 'Закрыть долг до нуля (' + debt.toFixed(2) + ' ₽)', bg: '#1e7e34', disabled: !(debt > 0) },
+            { value: 'custom', label: 'Внести произвольную сумму', bg: '#2b579a' }
+        ]);
         if (!choice || choice === 'cancel') return { mode: 'abort' };
         if (choice === 'debt') return { mode: 'sum', sum: debt };
         const s = promptSignedSum(orderSum.toFixed(2));
         return s === null ? { mode: 'abort' } : { mode: 'custom', sum: s };
+    }
+
+    // Проставляет 4 поля количеств по всем позициям заказа (POST _method=patch без перезагрузки)
+    async function fillOrderQuantitiesTm(orderId) {
+        const csrf = getCsrfToken();
+        const sel = '.ma-orders__order-item[data-order-id="' + CSS.escape(orderId) + '"]';
+        let cards = [...document.querySelectorAll(sel)];
+        let itemIds = [...new Set(cards.map((c) => c.id.replace('order-item-tr-', '')).filter(Boolean))];
+        if (!itemIds.length) {
+            const r0 = await fetch('/order_items?search[order_id_eq]=' + encodeURIComponent(orderId) + '&show_archive=1', { credentials: 'same-origin' });
+            const d0 = new DOMParser().parseFromString(await r0.text(), 'text/html');
+            itemIds = [...new Set([...d0.querySelectorAll(sel)].map((c) => c.id.replace('order-item-tr-', '')).filter(Boolean))];
+        }
+        if (!itemIds.length) throw new Error('Не найдены позиции заказа ' + orderId);
+
+        for (const itemId of itemIds) {
+            const r = await fetch('/order_items/' + encodeURIComponent(itemId) + '/edit?fancybox=true', { credentials: 'same-origin' });
+            const f = new DOMParser().parseFromString(await r.text(), 'text/html').forms[0];
+            if (!f) throw new Error('Форма позиции ' + itemId + ' не найдена');
+            const ordered = Number(f.elements.namedItem('order_item[qnt_ordered]')?.value || f.elements.namedItem('order_item[qnt]')?.value || 0);
+            if (!(ordered >= 0)) throw new Error('Некорректное количество заказано у позиции ' + itemId);
+            const fd = new FormData();
+            [...f.elements].forEach((el) => {
+                if (!el.name) return;
+                const t = (el.type || '').toLowerCase();
+                if (t === 'checkbox' || t === 'radio') { if (el.checked) fd.append(el.name, el.value || 'on'); }
+                else if (el.tagName === 'SELECT' && el.multiple) { [...el.selectedOptions].forEach((o) => fd.append(el.name, o.value)); }
+                else fd.append(el.name, el.value);
+            });
+            ['qnt_ordered', 'qnt_confirmed', 'qnt_accept', 'qnt_income'].forEach((k) => fd.set('order_item[' + k + ']', String(ordered)));
+            fd.set('_method', 'patch');
+            fd.set('authenticity_token', csrf);
+            await fetch('/order_items/' + encodeURIComponent(itemId), {
+                method: 'POST', credentials: 'same-origin', body: fd, redirect: 'manual',
+                headers: { 'X-CSRF-Token': csrf, 'X-Requested-With': 'XMLHttpRequest' }
+            });
+            const rc = await fetch('/order_items/' + encodeURIComponent(itemId) + '/edit?fancybox=true', { credentials: 'same-origin' });
+            const fc = new DOMParser().parseFromString(await rc.text(), 'text/html').forms[0];
+            if (Number(fc?.elements.namedItem('order_item[qnt_income]')?.value) !== ordered) {
+                throw new Error('Количество позиции ' + itemId + ' не сохранилось');
+            }
+        }
+    }
+
+    // Смена статуса заказа с верхней позиции в DOM
+    async function changeOrderStatusTm(orderId, statusId, returnUrl = location.pathname + location.search) {
+        const topCard = document.querySelector('.ma-orders__order-item[data-order-id="' + CSS.escape(orderId) + '"]');
+        const topItemId = topCard?.id.replace('order-item-tr-', '');
+        if (!topItemId) throw new Error('Не найдена верхняя позиция заказа ' + orderId);
+        const u = '/order_items/change_status?lazy_menu=1&order_item_ids=' + encodeURIComponent(topItemId) +
+            '&return_order_item_url=' + encodeURIComponent(returnUrl) + '&status_id=' + encodeURIComponent(statusId);
+        const r = await fetch(u, {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'X-CSRF-Token': getCsrfToken(), 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json, text/javascript, */*' }
+        });
+        const txt = await r.text();
+        if (!r.ok || /data-status-change-error/.test(txt)) throw new Error('Смена статуса не удалась (HTTP ' + r.status + ')');
+
+        const label = Number(statusId) === CONFIG.issuedStatusId ? 'Выдано' : (Number(statusId) === CONFIG.readyForPickupStatusId ? 'Готов к выдаче' : null);
+        document.querySelectorAll('.ma-orders__order-item[data-order-id="' + CSS.escape(orderId) + '"] .order-status-dropdown').forEach((dd) => {
+            dd.dataset.currentStatusId = String(statusId);
+            const b = dd.querySelector('button');
+            if (b && label) {
+                if (b.firstChild?.nodeType === 3) b.firstChild.nodeValue = label + ' ';
+                else b.prepend(document.createTextNode(label + ' '));
+            }
+        });
     }
 
     async function handlePaymentAction(group, btn, kind) {
@@ -695,11 +682,248 @@
 
         setGroupBusy(group, true);
         try {
-            if (kind === 'order') {
+            if (kind === 'paid_issued') {
+                const orderSum = await getOrderSum(card, orderId);
+                if (!(orderSum > 0)) { showCopiedToast(btn, 'Сумма заказа = 0'); return; }
+
+                const history = readHistory();
+                const prev = [...history].reverse().find((h) => h.ok && !h.undone &&
+                    String(h.cid) === String(cid) && String(h.orderId) === String(orderId) && h.type === 'order');
+                if (prev && Date.now() - prev.t < CONFIG.repeatPayCooldownMs) {
+                    const sec = Math.ceil((CONFIG.repeatPayCooldownMs - (Date.now() - prev.t)) / 1000);
+                    alert('Повторная оплата по заказу №' + orderId + ' заблокирована таймаутом. Повтор через ' + sec + ' сек.');
+                    return;
+                }
+
+                const resolved = await resolveOrderPayment(cid, orderId, orderSum);
+                if (resolved.mode === 'abort') return;
+                if (resolved.sum <= 0) { alert('Кнопка «оплачен и выдан» работает только на положительную оплату. Возвраты — через «внести сумму».'); return; }
+
+                const warnLine = prev ? '\nВНИМАНИЕ: по этому заказу уже была оплата ' + Number(prev.sum).toFixed(2) + ' ₽!' : '';
+                if (!confirm('Цепочка «оплачен и выдан» для заказа №' + orderId + ':\n' +
+                    '1) внести оплату ' + resolved.sum.toFixed(2) + ' ₽ клиенту ' + customerName + ' (ID ' + cid + ')\n' +
+                    '2) проставить все количества по заказу (подтверждено/накладная/пришло)\n' +
+                    '3) сменить статус заказа на «Выдано»' + warnLine)) return;
+
+                await executePayment({
+                    cid, orderId, type: 'order', sum: resolved.sum,
+                    makeDesc: (stamp) => 'Оплата по заказу № ' + orderId + ' ' + stamp
+                });
+                showCopiedToast(btn, 'Оплата прошла, выдача…');
+                try {
+                    await fillOrderQuantitiesTm(orderId);
+                    await changeOrderStatusTm(orderId, CONFIG.issuedStatusId);
+                } catch (stepErr) {
+                    throw new Error(stepErr.message + '\n(Оплата уже проведена и в журнале — при необходимости отмените её кнопкой ↩)');
+                }
+                showCopiedToast(btn, 'Оплачен и выдан ✓');
+
+            } else if (kind === 'order') {
                 const history = readHistory();
                 const prev = [...history].reverse().find((h) => h.ok && !h.undone &&
                     String(h.cid) === String(cid) && String(h.orderId) === String(orderId) && h.type === 'order');
                 if (prev && Date.now() - prev.t < CONFIG.repeatPayCooldownMs) {
                     const sec = Math.ceil((CONFIG.repeatPayCooldownMs - (Date.now() - prev.t)) / 1000);
                     alert('Повтор по заказу №' + orderId + ' (' + customerName + ') заблокирован таймаутом.\nУже оплачено ' +
-                        Number(prev.sum).toFixed(2) + ' ₽ в ' + new Date(prev.t).toLocaleTimeString() + '.\nП
+                        Number(prev.sum).toFixed(2) + ' ₽ в ' + new Date(prev.t).toLocaleTimeString() + '.\nПовтор через ' + sec + ' сек.');
+                    showCopiedToast(btn, 'Повтор заблокирован');
+                    return;
+                }
+
+                const orderSum = await getOrderSum(card, orderId);
+                if (!(orderSum > 0)) { showCopiedToast(btn, 'Сумма заказа = 0'); return; }
+
+                const resolved = await resolveOrderPayment(cid, orderId, orderSum);
+                if (resolved.mode === 'abort') return;
+
+                const warnLine = prev ? '\nВНИМАНИЕ: по заказу №' + orderId + ' уже есть оплата ' + Number(prev.sum).toFixed(2) +
+                    ' ₽ (' + new Date(prev.t).toLocaleString() + ')!' : '';
+                if (!confirm(buildPaymentConfirm(resolved.sum, cid, customerName, orderId, warnLine))) return;
+
+                const isExactOrder = resolved.mode === 'sum' && resolved.sum === orderSum;
+                const makeDesc = (stamp) => resolved.sum < 0
+                    ? 'Возврат (заказ № ' + orderId + ') ' + stamp
+                    : (isExactOrder ? 'Оплата по заказу № ' + orderId + ' ' + stamp : 'Оплата по заказу № ' + orderId + ' частично/другое ' + stamp);
+
+                await executePayment({
+                    cid, orderId, type: resolved.sum < 0 ? 'refund' : (isExactOrder ? 'order' : 'custom'),
+                    sum: resolved.sum, makeDesc
+                });
+                showCopiedToast(btn, resolved.sum < 0 ? ('Возврат ' + Math.abs(resolved.sum).toFixed(2)) : ('Внесено ' + resolved.sum.toFixed(2) + ' ₽'));
+
+            } else if (kind === 'custom') {
+                const sum = promptSignedSum('');
+                if (sum === null) return;
+                if (!confirm(buildPaymentConfirm(sum, cid, customerName, orderId))) return;
+                await executePayment({
+                    cid, orderId, type: sum < 0 ? 'refund' : 'custom', sum,
+                    makeDesc: (stamp) => sum < 0 ? ('Возврат (заказ № ' + orderId + ') ' + stamp) : ('Внесение оплаты (скрипт) ' + stamp)
+                });
+                showCopiedToast(btn, sum < 0 ? ('Возврат ' + Math.abs(sum).toFixed(2)) : ('Внесено ' + sum.toFixed(2) + ' ₽'));
+
+            } else if (kind === 'debt') {
+                const freshText = await refreshClientBalance(cid);
+                const balance = parseMoney(freshText);
+                const debt = Math.max(0, Math.round(-balance * 100) / 100);
+                if (debt <= 0) {
+                    const choice = await askPayChoice('Баланс клиента не отрицательный', [
+                        'Клиент ' + customerName + ' (ID ' + cid + '), свежий баланс: ' + freshText + ' ₽.'
+                    ], [
+                        { value: 'cancel', label: 'Отменить', bg: '#6c757d' },
+                        { value: 'custom', label: 'Внести произвольную сумму (можно <0)', bg: '#2b579a' }
+                    ]);
+                    if (choice !== 'custom') return;
+                    const sum = promptSignedSum('');
+                    if (sum === null) return;
+                    if (!confirm(buildPaymentConfirm(sum, cid, customerName, orderId))) return;
+                    await executePayment({
+                        cid, orderId, type: sum < 0 ? 'refund' : 'custom', sum,
+                        makeDesc: (s) => sum < 0 ? ('Возврат (заказ № ' + orderId + ') ' + s) : ('Внесение оплаты (скрипт) ' + s)
+                    });
+                    showCopiedToast(btn, sum < 0 ? 'Возврат проведён' : 'Оплата внесена');
+                    return;
+                }
+                if (!confirm('Закрыть долг клиента до нуля: ' + debt.toFixed(2) + ' ₽ ' + customerName + ' ' + cid + '?')) return;
+                await executePayment({
+                    cid, orderId, type: 'debt', sum: debt,
+                    makeDesc: (s) => 'Погашение долга до нуля (скрипт) ' + s
+                });
+                showCopiedToast(btn, 'Долг закрыт');
+
+            } else if (kind === 'undo') {
+                const item = [...readHistory()].reverse().find((h) => h.ok && !h.undone && String(h.cid) === String(cid));
+                if (!item) { showCopiedToast(btn, 'Нет оплат этого клиента в журнале'); return; }
+                if (String(item.cid) !== String(cid)) { alert('Несовпадение клиента — отмена заблокирована'); return; }
+
+                if (!confirm('Отменить последнюю операцию этого клиента?\nКлиент: ' + customerName + ' (ID ' + cid + ')' +
+                    '\nИз заказа № ' + (item.orderId || orderId) +
+                    '\nДата: ' + new Date(item.t).toLocaleString() +
+                    '\nСумма: ' + Number(item.sum).toFixed(2) + ' ₽' +
+                    '\nОписание: ' + item.description)) return;
+
+                let bid = item.balanceId;
+                if (!bid) bid = await findCreatedBalanceId(item.cid, item.description);
+                if (!bid) {
+                    await refreshClientBalance(cid);
+                    alert('Запись с описанием «' + item.description + '» не найдена на странице баланса этого клиента.\nОна НЕ помечена отменённой. Проверьте, не удалена ли она уже.');
+                    return;
+                }
+                await deleteBalanceRecord(item.cid, bid, cid);
+                const afterText = await fetchClientBalanceText(cid);
+                applyBalanceTextToCards(cid, afterText);
+                patchHistory(item.id, { undone: true, undoneAt: Date.now(), undoBalanceAfter: parseMoney(afterText), resolvedBalanceId: bid });
+                showCopiedToast(btn, 'Операция отменена');
+            }
+        } catch (err) {
+            console.error('[TM Pay]', err);
+            alert('Ошибка операции: ' + (err?.message || err));
+            showCopiedToast(btn, 'Ошибка (см. журнал)');
+        } finally {
+            setGroupBusy(group, false);
+        }
+    }
+
+    function injectPaymentButtons() {
+        document.querySelectorAll('.ma-orders__order-item[data-order-id]').forEach((card) => {
+            const head = card.querySelector(':scope > .ma-orders__order-item__head') || card.querySelector('.ma-orders__order-item__head');
+            const important = head?.querySelector('.order-info-customer .ma-customer__important');
+            if (!important || important.querySelector('.tm-pay-group')) return;
+
+            const group = document.createElement('span');
+            group.className = 'tm-pay-group';
+            Object.assign(group.style, { display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: '4px', marginLeft: '10px' });
+
+            CONFIG.paymentButtons.forEach((item) => {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.textContent = item.text;
+                b.title = item.title;
+                Object.assign(b.style, {
+                    padding: '2px 6px', fontSize: '11px', lineHeight: '1.3', border: 'none',
+                    borderRadius: '3px', background: item.bg, color: '#fff', cursor: 'pointer'
+                });
+                b.addEventListener('click', (e) => {
+                    e.preventDefault(); e.stopPropagation();
+                    handlePaymentAction(group, b, item.kind);
+                });
+                group.append(b);
+            });
+
+            const undoBtn = document.createElement('button');
+            undoBtn.type = 'button';
+            undoBtn.textContent = '↩';
+            undoBtn.title = 'Отменить последнюю оплату/возврат скрипта ЭТОГО клиента (из журнала, работает после перезагрузки)';
+            Object.assign(undoBtn.style, {
+                padding: '2px 5px', fontSize: '11px', lineHeight: '1.3', border: 'none',
+                borderRadius: '3px', background: '#6c757d', color: '#fff', cursor: 'pointer'
+            });
+            undoBtn.addEventListener('click', (e) => {
+                e.preventDefault(); e.stopPropagation();
+                handlePaymentAction(group, undoBtn, 'undo');
+            });
+            group.append(undoBtn);
+            important.append(group);
+        });
+    }
+
+    // Авто-проставление количеств при ШТАТНОЙ ручной смене статуса на «Готов к выдаче» (status_id=7)
+    (function initAutoFillOnReadyStatus() {
+        if (!CONFIG.autoFillQuantitiesOnReadyStatus || window.__abAutoQtyHooked) return;
+        window.__abAutoQtyHooked = true;
+        let lastKey = '';
+        const onDone = (url) => {
+            try {
+                if (!url || !url.includes('/order_items/change_status')) return;
+                const u = new URL(url, location.origin);
+                if (u.searchParams.get('status_id') !== String(CONFIG.readyForPickupStatusId)) return;
+                const rawIds = (u.searchParams.get('order_item_ids') || '').split(/[\s,]+/).filter(Boolean);
+                if (!rawIds.length) return;
+                const key = rawIds.join(',') + ':' + Math.floor(Date.now() / 4000);
+                if (key === lastKey) return;
+                lastKey = key;
+                setTimeout(async () => {
+                    for (const itemId of rawIds) {
+                        const c = document.getElementById('order-item-tr-' + CSS.escape(itemId));
+                        const oid = c?.dataset.orderId;
+                        if (!oid) continue;
+                        const nums = (c.querySelector('.subitem-sum p.text-nowrap')?.innerText || '').match(/\d+/g)?.map(Number) || [];
+                        if (!nums.length || nums[1] !== nums[0] || nums[2] !== nums[0] || nums[3] !== nums[0]) {
+                            try { await fillOrderQuantitiesTm(oid); } catch (e) { console.error('[TM auto qty]', e); }
+                        }
+                    }
+                }, 900);
+            } catch (e) {}
+        };
+        if (window.jQuery) {
+            window.jQuery(document).on('ajaxComplete', (e, xhr) => { try { onDone(xhr.responseURL); } catch (err) {} });
+        }
+    })();
+
+    // ==================== 5. БЛОК ИСПОЛНЕНИЯ ====================
+
+    function runAllModifications() {
+        highlightPrepaymentOrders();
+        fixPhoneLinks();
+        enhancePhoneAndMessengers();
+        injectPrintButtons();
+        injectPaymentButtons();
+    }
+
+    function init() {
+        runAllModifications();
+        let debounceTimer = null;
+        const observer = new MutationObserver((mutations) => {
+            const hasAddedNodes = mutations.some((m) => m.addedNodes.length > 0);
+            if (!hasAddedNodes) return;
+            clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(() => runAllModifications(), CONFIG.ajaxRenderDelayMs);
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+    }
+
+    if (document.readyState === 'complete') {
+        init();
+    } else {
+        window.addEventListener('load', init, { once: true });
+    }
+})();
