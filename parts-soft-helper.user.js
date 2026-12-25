@@ -981,3 +981,31 @@
             important.append(group);
         });
     }
+    // ==================== 5. БЛОК ИСПОЛНЕНИЯ ====================
+
+    function runAllModifications() {
+        highlightPrepaymentOrders();
+        fixPhoneLinks();
+        enhancePhoneAndMessengers();
+        injectPrintButtons();
+        injectPaymentButtons();
+    }
+
+    function init() {
+        runAllModifications();
+        let debounceTimer = null;
+        const observer = new MutationObserver((mutations) => {
+            const hasAddedNodes = mutations.some((m) => m.addedNodes.length > 0);
+            if (!hasAddedNodes) return;
+            clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(() => runAllModifications(), CONFIG.ajaxRenderDelayMs);
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+    }
+
+    if (document.readyState === 'complete') {
+        init();
+    } else {
+        window.addEventListener('load', init, { once: true });
+    }
+})();
