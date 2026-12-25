@@ -327,7 +327,7 @@
         });
     }
 
-    // ==================== 4. МОДУЛЬ ОПЛАТ И ВЫДАЧИ (v4.4) ====================
+    // ==================== 4. МОДУЛЬ ОПЛАТ, КОЛИЧЕСТВ И ВЫДАЧИ (v4.5) ====================
 
     const parseMoney = (s) => Number(String(s ?? '').replace(/[\s\u00A0]/g, '').replace(',', '.')) || 0;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -355,6 +355,7 @@
         return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
     }
 
+    // --- Журнал оплат в localStorage (переживает перезагрузку) ---
     function readHistory() {
         try { return JSON.parse(localStorage.getItem(CONFIG.historyStorageKey || 'abPayHistoryV1') || '[]'); } catch (e) { return []; }
     }
@@ -374,6 +375,7 @@
         if (idx >= 0) { Object.assign(list[idx], patch); writeHistory(list); }
     }
 
+    // --- Баланс и сумма заказа ---
     async function getOrderSum(card, orderId) {
         const scope = document.querySelectorAll('.ma-orders__order-item[data-order-id="' + CSS.escape(orderId) + '"]');
         for (const c of scope) {
@@ -428,6 +430,7 @@
         return txt;
     }
 
+    // --- Платежи / удаление записей баланса ---
     async function postBalancePayment(cid, sum, description) {
         const csrf = getCsrfToken();
         const fd = new FormData();
@@ -475,6 +478,7 @@
         return null;
     }
 
+    // --- UI-хелперы ---
     function askPayChoice(title, lines, options) {
         return new Promise((resolve) => {
             const overlay = document.createElement('div');
@@ -603,73 +607,178 @@
         return s === null ? { mode: 'abort' } : { mode: 'custom', sum: s };
     }
 
-    // Проставляет 4 поля количеств по всем позициям заказа (POST _method=patch без перезагрузки)
-    async function fillOrderQuantitiesTm(orderId) {
-        const csrf = getCsrfToken();
-        const sel = '.ma-orders__order-item[data-order-id="' + CSS.escape(orderId) + '"]';
-        let cards = [...document.querySelectorAll(sel)];
-        let itemIds = [...new Set(cards.map((c) => c.id.replace('order-item-tr-', '')).filter(Boolean))];
-        if (!itemIds.length) {
-            const r0 = await fetch('/order_items?search[order_id_eq]=' + encodeURIComponent(orderId) + '&show_archive=1', { credentials: 'same-origin' });
-            const d0 = new DOMParser().parseFromString(await r0.text(), 'text/html');
-            itemIds = [...new Set([...d0.querySelectorAll(sel)].map((c) => c.id.replace('order-item-tr-', '')).filter(Boolean))];
-        }
-        if (!itemIds.length) throw new Error('Не найдены позиции заказа ' + orderId);
+    // ==================== ПОЗИЦИИ, КОЛИЧЕСТВА И МАССОВЫЙ СТАТУС ====================
+    const EXCLUDE_QTY_STATUS_IDS = [9, 10, 11]; // Отказ поставки, Отказ покупателя, Возврат
 
-        for (const itemId of itemIds) {
-            const r = await fetch('/order_items/' + encodeURIComponent(itemId) + '/edit?fancybox=true', { credentials: 'same-origin' });
-            const f = new DOMParser().parseFromString(await r.text(), 'text/html').forms[0];
-            if (!f) throw new Error('Форма позиции ' + itemId + ' не найдена');
-            const ordered = Number(f.elements.namedItem('order_item[qnt_ordered]')?.value || f.elements.namedItem('order_item[qnt]')?.value || 0);
-            if (!(ordered >= 0)) throw new Error('Некорректное количество заказано у позиции ' + itemId);
-            const fd = new FormData();
-            [...f.elements].forEach((el) => {
-                if (!el.name) return;
-                const t = (el.type || '').toLowerCase();
-                if (t === 'checkbox' || t === 'radio') { if (el.checked) fd.append(el.name, el.value || 'on'); }
-                else if (el.tagName === 'SELECT' && el.multiple) { [...el.selectedOptions].forEach((o) => fd.append(el.name, o.value)); }
-                else fd.append(el.name, el.value);
-            });
-            ['qnt_ordered', 'qnt_confirmed', 'qnt_accept', 'qnt_income'].forEach((k) => fd.set('order_item[' + k + ']', String(ordered)));
-            fd.set('_method', 'patch');
-            fd.set('authenticity_token', csrf);
-            await fetch('/order_items/' + encodeURIComponent(itemId), {
-                method: 'POST', credentials: 'same-origin', body: fd, redirect: 'manual',
-                headers: { 'X-CSRF-Token': csrf, 'X-Requested-With': 'XMLHttpRequest' }
-            });
-            const rc = await fetch('/order_items/' + encodeURIComponent(itemId) + '/edit?fancybox=true', { credentials: 'same-origin' });
-            const fc = new DOMParser().parseFromString(await rc.text(), 'text/html').forms[0];
-            if (Number(fc?.elements.namedItem('order_item[qnt_income]')?.value) !== ordered) {
-                throw new Error('Количество позиции ' + itemId + ' не сохранилось');
-            }
-        }
+    function getEligibleOrderItemIds(orderId) {
+        const excl = (CONFIG.excludeStatusIds || EXCLUDE_QTY_STATUS_IDS).map(Number);
+        const sel = '.ma-orders__order-item[data-order-id="' + CSS.escape(String(orderId)) + '"]';
+        return [...new Set([...document.querySelectorAll(sel)].filter((c) => {
+            const st = Number(c.querySelector('.order-status-dropdown')?.dataset.currentStatusId || 0);
+            return !excl.includes(st);
+        }).map((c) => c.id.replace('order-item-tr-', '')).filter(Boolean))];
     }
 
-    // Смена статуса заказа с верхней позиции в DOM
-    async function changeOrderStatusTm(orderId, statusId, returnUrl = location.pathname + location.search) {
-        const topCard = document.querySelector('.ma-orders__order-item[data-order-id="' + CSS.escape(orderId) + '"]');
-        const topItemId = topCard?.id.replace('order-item-tr-', '');
-        if (!topItemId) throw new Error('Не найдена верхняя позиция заказа ' + orderId);
-        const u = '/order_items/change_status?lazy_menu=1&order_item_ids=' + encodeURIComponent(topItemId) +
-            '&return_order_item_url=' + encodeURIComponent(returnUrl) + '&status_id=' + encodeURIComponent(statusId);
+    // Точный поиск строки с количествами (НЕ строка срока доставки). Меняет только позиции, которые есть в DOM на экране.
+    function syncQtyDomForOrder(orderId, verifiedMap) {
+        let touched = 0;
+        const sel = '.ma-orders__order-item[data-order-id="' + CSS.escape(String(orderId)) + '"]';
+        document.querySelectorAll(sel).forEach((card) => {
+            const itemId = card.id.replace('order-item-tr-', '');
+            const p = [...card.querySelectorAll('.subitem-sum p')].find((x) => x.querySelector('[data-caption="Подтверждено"]'));
+            if (!p) return;
+            const ord = verifiedMap && verifiedMap[itemId] !== undefined
+                ? Number(verifiedMap[itemId])
+                : Number(p.querySelector('[data-caption="Количество заказано"]')?.textContent.trim());
+            if (!(ord >= 0)) return;
+            ['Подтверждено', 'Подтверждено накладной', 'Количество пришло'].forEach((cap) => {
+                const el = p.querySelector('[data-caption="' + cap + '"]');
+                if (el) el.textContent = String(ord);
+            });
+            touched++;
+        });
+        return touched;
+    }
+
+    function qtyFormToFormData(f) {
+        const fd = new FormData();
+        [...f.elements].forEach((el) => {
+            if (!el.name) return;
+            const t = (el.type || '').toLowerCase();
+            if (t === 'checkbox' || t === 'radio') {
+                if (el.checked) fd.append(el.name, el.value || 'on');
+            } else if (el.tagName === 'SELECT' && el.multiple) {
+                [...el.selectedOptions].forEach((o) => fd.append(el.name, o.value));
+            } else fd.append(el.name, el.value);
+        });
+        return fd;
+    }
+
+    // Пишет ТОЛЬКО qnt_confirmed, qnt_accept, qnt_income из order_item[qnt]. qnt и qnt_ordered НЕ меняет.
+    async function fillOrderQuantitiesTm(orderId, itemIds) {
+        const ids = (itemIds && itemIds.length) ? itemIds : getEligibleOrderItemIds(orderId);
+        const csrf = getCsrfToken();
+        const verified = {};
+        let okCount = 0;
+
+        for (const itemId of ids) {
+            try {
+                const r = await fetch('/order_items/' + encodeURIComponent(itemId) + '/edit?fancybox=true', { credentials: 'same-origin' });
+                const f = new DOMParser().parseFromString(await r.text(), 'text/html').forms[0];
+                if (!f) throw new Error('форма не найдена');
+                const ordered = Number(f.elements.namedItem('order_item[qnt]')?.value || 0);
+                const fd = qtyFormToFormData(f);
+                ['qnt_confirmed', 'qnt_accept', 'qnt_income'].forEach((k) => fd.set('order_item[' + k + ']', String(ordered)));
+                fd.set('_method', 'patch');
+                fd.set('authenticity_token', csrf);
+
+                await fetch('/order_items/' + encodeURIComponent(itemId), {
+                    method: 'POST', credentials: 'same-origin', body: fd, redirect: 'manual',
+                    headers: { 'X-CSRF-Token': csrf }
+                });
+
+                // Факт-проверка чтением формы с сервера
+                const rc = await fetch('/order_items/' + encodeURIComponent(itemId) + '/edit?fancybox=true', { credentials: 'same-origin' });
+                const fc = new DOMParser().parseFromString(await rc.text(), 'text/html').forms[0];
+                const gotC = Number(fc?.elements.namedItem('order_item[qnt_confirmed]')?.value);
+                const gotI = Number(fc?.elements.namedItem('order_item[qnt_income]')?.value);
+                if (gotC === ordered && gotI === ordered) {
+                    okCount++;
+                    verified[itemId] = ordered;
+                }
+            } catch (e) { console.error('[TM fill qty]', itemId, e); }
+        }
+
+        // Обновляем DOM только ПОСЛЕ завершения всех запросов (+ контрольный проход через 0.8 с)
+        if (Object.keys(verified).length) {
+            syncQtyDomForOrder(orderId, verified);
+            setTimeout(() => syncQtyDomForOrder(orderId, verified), 800);
+        }
+        return { total: ids.length, ok: okCount, failed: ids.length - okCount };
+    }
+
+    // Проверенная массовая смена статуса (один запрос, order_item_ids через пробел, отказные не передаются)
+    async function changeOrderStatusTm(orderId, statusId, itemIds) {
+        const ids = (itemIds && itemIds.length) ? itemIds : getEligibleOrderItemIds(orderId);
+        if (!ids.length) throw new Error('Нет подходящих позиций для смены статуса (отказные исключены)');
+
+        const u = '/order_items/change_status?lazy_menu=1&order_item_ids=' + encodeURIComponent(ids.join(' ')) +
+            '&return_order_item_url=' + encodeURIComponent(location.pathname + location.search) +
+            '&status_id=' + encodeURIComponent(statusId);
         const r = await fetch(u, {
             method: 'POST', credentials: 'same-origin',
             headers: { 'X-CSRF-Token': getCsrfToken(), 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json, text/javascript, */*' }
         });
         const txt = await r.text();
-        if (!r.ok || /data-status-change-error/.test(txt)) throw new Error('Смена статуса не удалась (HTTP ' + r.status + ')');
+        if (!r.ok || /data-status-change-error/.test(txt)) throw new Error('Статус не изменён (HTTP ' + r.status + ')');
 
-        const label = Number(statusId) === CONFIG.issuedStatusId ? 'Выдано' : (Number(statusId) === CONFIG.readyForPickupStatusId ? 'Готов к выдаче' : null);
-        document.querySelectorAll('.ma-orders__order-item[data-order-id="' + CSS.escape(orderId) + '"] .order-status-dropdown').forEach((dd) => {
+        const opt = document.querySelector('#status_id option[value="' + CSS.escape(String(statusId)) + '"]');
+        const color = opt?.dataset.color || '#b2b2b2';
+        const label = (opt?.textContent || 'Выдано').trim();
+        document.querySelectorAll('.ma-orders__order-item').forEach((c) => {
+            if (!ids.includes(c.id.replace('order-item-tr-', ''))) return;
+            const dd = c.querySelector('.order-status-dropdown');
+            if (!dd) return;
             dd.dataset.currentStatusId = String(statusId);
             const b = dd.querySelector('button');
-            if (b && label) {
+            if (b) {
+                b.style.backgroundColor = color;
+                b.style.borderColor = color;
+                b.style.color = '#000000';
                 if (b.firstChild?.nodeType === 3) b.firstChild.nodeValue = label + ' ';
                 else b.prepend(document.createTextNode(label + ' '));
             }
         });
+        return ids;
     }
 
+    // Автозапуск количеств при ШТАТНОЙ ручной смене статуса в «Готов к выдаче» (id 7)
+    (function initAutoFillOnReadyStatus() {
+        if (!CONFIG.autoFillQuantitiesOnReadyStatus || window.__abAutoQtyHooked) return;
+        window.__abAutoQtyHooked = true;
+        let lastKey = '';
+
+        const onLink = (href) => {
+            try {
+                if (!href || !href.includes('/order_items/change_status')) return;
+                const u = new URL(href, location.origin);
+                const st = u.searchParams.get('status_id') || '';
+                const readyId = String(CONFIG.readyForPickupStatusId || 7);
+                if (st !== readyId) return;
+                const rawIds = (u.searchParams.get('order_item_ids') || '').split(/[\s,]+/).filter(Boolean);
+                if (!rawIds.length) return;
+                const key = rawIds.join(',') + ':' + st + ':' + Math.floor(Date.now() / 4000);
+                if (key === lastKey) return;
+                lastKey = key;
+
+                setTimeout(async () => {
+                    const seenOrders = new Set();
+                    for (const itemId of rawIds) {
+                        const card = document.getElementById('order-item-tr-' + CSS.escape(itemId));
+                        const oid = card?.dataset.orderId;
+                        if (!oid || seenOrders.has(String(oid))) continue;
+                        seenOrders.add(String(oid));
+                        const ids = getEligibleOrderItemIds(oid);
+                        if (ids.length) {
+                            try { await fillOrderQuantitiesTm(oid, ids); } catch (e) { console.error('[TM auto qty]', e); }
+                        }
+                    }
+                }, 1000); // штатный скрипт успевает заменить карточку после своего запроса
+            } catch (e) {}
+        };
+
+        if (window.jQuery) {
+            window.jQuery(document).on('ajax:complete', '[data-status="true"]', function() {
+                onLink(this.getAttribute('href'));
+            });
+        }
+        document.addEventListener('ajax:complete', (e) => {
+            const link = e.target?.closest?.('a[href*="change_status"]') || e.target;
+            onLink(link?.getAttribute?.('href') || '');
+        }, true);
+    })();
+
+    // ==================== ОБРАБОТЧИКИ КНОПОК ОПЛАТЫ/ВЫДАЧИ ====================
     async function handlePaymentAction(group, btn, kind) {
         const card = btn.closest('.ma-orders__order-item');
         const head = card?.querySelector('.ma-orders__order-item__head') || group.closest('.ma-orders__order-item__head');
@@ -683,6 +792,10 @@
         setGroupBusy(group, true);
         try {
             if (kind === 'paid_issued') {
+                const eligibleIds = getEligibleOrderItemIds(orderId);
+                const totalIds = [...new Set([...document.querySelectorAll('.ma-orders__order-item[data-order-id="' + CSS.escape(orderId) + '"]')].map((c) => c.id.replace('order-item-tr-', '')))].length;
+                if (!eligibleIds.length) { showCopiedToast(btn, 'Все позиции в отказах — пропуск'); return; }
+
                 const orderSum = await getOrderSum(card, orderId);
                 if (!(orderSum > 0)) { showCopiedToast(btn, 'Сумма заказа = 0'); return; }
 
@@ -699,11 +812,13 @@
                 if (resolved.mode === 'abort') return;
                 if (resolved.sum <= 0) { alert('Кнопка «оплачен и выдан» работает только на положительную оплату. Возвраты — через «внести сумму».'); return; }
 
-                const warnLine = prev ? '\nВНИМАНИЕ: по этому заказу уже была оплата ' + Number(prev.sum).toFixed(2) + ' ₽!' : '';
+                const skipInfo = (totalIds > eligibleIds.length)
+                    ? '\nОтказные позиции (9/10/11) будут ПРОПУЩЕНЫ: ' + (totalIds - eligibleIds.length) + ' шт.'
+                    : '';
                 if (!confirm('Цепочка «оплачен и выдан» для заказа №' + orderId + ':\n' +
                     '1) внести оплату ' + resolved.sum.toFixed(2) + ' ₽ клиенту ' + customerName + ' (ID ' + cid + ')\n' +
-                    '2) проставить все количества по заказу (подтверждено/накладная/пришло)\n' +
-                    '3) сменить статус заказа на «Выдано»' + warnLine)) return;
+                    '2) проставить количества у позиций: ' + eligibleIds.length + ' шт.\n' +
+                    '3) перевести в «Выдано» эти позиции одним запросом' + skipInfo)) return;
 
                 await executePayment({
                     cid, orderId, type: 'order', sum: resolved.sum,
@@ -711,8 +826,9 @@
                 });
                 showCopiedToast(btn, 'Оплата прошла, выдача…');
                 try {
-                    await fillOrderQuantitiesTm(orderId);
-                    await changeOrderStatusTm(orderId, CONFIG.issuedStatusId);
+                    const qtyRes = await fillOrderQuantitiesTm(orderId, eligibleIds);
+                    if (qtyRes.ok !== qtyRes.total) throw new Error('Количества заполнены не полностью (' + qtyRes.ok + '/' + qtyRes.total + ') — статус в «Выдано» не менял');
+                    await changeOrderStatusTm(orderId, CONFIG.issuedStatusId || 8, eligibleIds);
                 } catch (stepErr) {
                     throw new Error(stepErr.message + '\n(Оплата уже проведена и в журнале — при необходимости отмените её кнопкой ↩)');
                 }
@@ -865,65 +981,3 @@
             important.append(group);
         });
     }
-
-    // Авто-проставление количеств при ШТАТНОЙ ручной смене статуса на «Готов к выдаче» (status_id=7)
-    (function initAutoFillOnReadyStatus() {
-        if (!CONFIG.autoFillQuantitiesOnReadyStatus || window.__abAutoQtyHooked) return;
-        window.__abAutoQtyHooked = true;
-        let lastKey = '';
-        const onDone = (url) => {
-            try {
-                if (!url || !url.includes('/order_items/change_status')) return;
-                const u = new URL(url, location.origin);
-                if (u.searchParams.get('status_id') !== String(CONFIG.readyForPickupStatusId)) return;
-                const rawIds = (u.searchParams.get('order_item_ids') || '').split(/[\s,]+/).filter(Boolean);
-                if (!rawIds.length) return;
-                const key = rawIds.join(',') + ':' + Math.floor(Date.now() / 4000);
-                if (key === lastKey) return;
-                lastKey = key;
-                setTimeout(async () => {
-                    for (const itemId of rawIds) {
-                        const c = document.getElementById('order-item-tr-' + CSS.escape(itemId));
-                        const oid = c?.dataset.orderId;
-                        if (!oid) continue;
-                        const nums = (c.querySelector('.subitem-sum p.text-nowrap')?.innerText || '').match(/\d+/g)?.map(Number) || [];
-                        if (!nums.length || nums[1] !== nums[0] || nums[2] !== nums[0] || nums[3] !== nums[0]) {
-                            try { await fillOrderQuantitiesTm(oid); } catch (e) { console.error('[TM auto qty]', e); }
-                        }
-                    }
-                }, 900);
-            } catch (e) {}
-        };
-        if (window.jQuery) {
-            window.jQuery(document).on('ajaxComplete', (e, xhr) => { try { onDone(xhr.responseURL); } catch (err) {} });
-        }
-    })();
-
-    // ==================== 5. БЛОК ИСПОЛНЕНИЯ ====================
-
-    function runAllModifications() {
-        highlightPrepaymentOrders();
-        fixPhoneLinks();
-        enhancePhoneAndMessengers();
-        injectPrintButtons();
-        injectPaymentButtons();
-    }
-
-    function init() {
-        runAllModifications();
-        let debounceTimer = null;
-        const observer = new MutationObserver((mutations) => {
-            const hasAddedNodes = mutations.some((m) => m.addedNodes.length > 0);
-            if (!hasAddedNodes) return;
-            clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(() => runAllModifications(), CONFIG.ajaxRenderDelayMs);
-        });
-        observer.observe(document.body, { childList: true, subtree: true });
-    }
-
-    if (document.readyState === 'complete') {
-        init();
-    } else {
-        window.addEventListener('load', init, { once: true });
-    }
-})();
