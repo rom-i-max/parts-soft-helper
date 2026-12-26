@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Autobark Order Items Helper
 // @namespace    https://github.com/rom-i-max/parts-soft-helper
-// @version      4.5.1
-// @description  Подсветка предоплаты, телефоны/WA/TG, печать счёта + оплаты/возвраты, кнопка «оплачен и выдан», количества и защита от дублей + фикс ширины кнопок печати
+// @version      4.6
+// @description  tested: Подсветка предоплаты, телефоны/WA/TG, печать счёта + оплаты/возвраты, кнопка «оплачен и выдан», количества и защита от дублей
 // @author       rom-i-max
 // @match        https://admin.autobark.ru/order_items*
 // @updateURL    https://raw.githubusercontent.com/rom-i-max/parts-soft-helper/main/parts-soft-helper.user.js
@@ -619,6 +619,24 @@
         }).map((c) => c.id.replace('order-item-tr-', '')).filter(Boolean))];
     }
 
+    // Получает ВСЕ неархивные позиции заказа с сервера (не только видимые в DOM)
+    async function getServerEligibleOrderItemIds(orderId) {
+        const excl = (CONFIG.excludeStatusIds || EXCLUDE_QTY_STATUS_IDS).map(Number);
+        const url = location.origin + '/order_items?search[order_id_eq]=' + encodeURIComponent(orderId);
+
+        const r = await fetch(url, { credentials: 'same-origin' });
+        if (!r.ok) throw new Error('Загрузка состава заказа HTTP ' + r.status);
+
+        const d = new DOMParser().parseFromString(await r.text(), 'text/html');
+        const sel = '.ma-orders__order-item[data-order-id="' + CSS.escape(String(orderId)) + '"]';
+        const ids = [...d.querySelectorAll(sel)].filter((c) => {
+            const st = Number(c.querySelector('.order-status-dropdown')?.dataset.currentStatusId || 0);
+            return !excl.includes(st);
+        }).map((c) => c.id.replace('order-item-tr-', '')).filter(Boolean);
+
+        return [...new Set(ids)];
+    }
+
     // Точный поиск строки с количествами (НЕ строка срока доставки). Меняет только позиции, которые есть в DOM на экране.
     function syncQtyDomForOrder(orderId, verifiedMap) {
         let touched = 0;
@@ -792,7 +810,7 @@
         setGroupBusy(group, true);
         try {
             if (kind === 'paid_issued') {
-                const eligibleIds = getEligibleOrderItemIds(orderId);
+                const eligibleIds = await getServerEligibleOrderItemIds(orderId);
                 const totalIds = [...new Set([...document.querySelectorAll('.ma-orders__order-item[data-order-id="' + CSS.escape(orderId) + '"]')].map((c) => c.id.replace('order-item-tr-', '')))].length;
                 if (!eligibleIds.length) { showCopiedToast(btn, 'Все позиции в отказах — пропуск'); return; }
 
