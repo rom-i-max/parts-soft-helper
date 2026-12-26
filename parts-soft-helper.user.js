@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Autobark Order Items Helper
 // @namespace    https://github.com/rom-i-max/parts-soft-helper
-// @version      4.4
-// @description  Подсветка предоплаты, телефоны/WA/TG, печать счёта + оплаты/возвраты, кнопка «оплачен и выдан», количества и защита от дублей
+// @version      4.5.1
+// @description  Подсветка предоплаты, телефоны/WA/TG, печать счёта + оплаты/возвраты, кнопка «оплачен и выдан», количества и защита от дублей + фикс ширины кнопок печати
 // @author       rom-i-max
 // @match        https://admin.autobark.ru/order_items*
 // @updateURL    https://raw.githubusercontent.com/rom-i-max/parts-soft-helper/main/parts-soft-helper.user.js
@@ -981,6 +981,46 @@
             important.append(group);
         });
     }
+
+
+// ==================== Ширина блока кнопок печати ====================
+(function fixPrintButtonsWidth() {
+    const STYLE_ID = 'ab-print-width-style';
+
+    if (!document.getElementById(STYLE_ID)) {
+        const style = document.createElement('style');
+        style.id = STYLE_ID;
+        style.textContent = `
+    .ab-order-id-grow {
+        flex: 1 1 auto !important;
+        width: auto !important;
+        min-width: 115px !important;
+    }
+    .ab-print-group button[title^="Настроить API-ключ"] {
+        display: none !important;
+    }
+`;
+
+        document.head.appendChild(style);
+    }
+
+    function apply() {
+        document.querySelectorAll('.ab-print-group').forEach(group => {
+            const parent = group.parentElement;
+            if (parent && !parent.classList.contains('ab-order-id-grow')) {
+                parent.classList.add('ab-order-id-grow');
+            }
+        });
+    }
+
+    apply();
+
+    new MutationObserver(apply).observe(document.body, {
+        childList: true,
+        subtree: true
+    });
+})();
+
     // ==================== 5. БЛОК ИСПОЛНЕНИЯ ====================
 
     function runAllModifications() {
